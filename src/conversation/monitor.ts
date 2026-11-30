@@ -91,6 +91,19 @@ export class ConversationMonitor {
   private chatRevision = 0;
   private pollInterval: number = 2000; // 默认2秒，从配置读取
 
+  /** 本地语音事件源（可选）：直接读音箱本地 ASR 事件，省掉「等轮询 + 云端取记录」 */
+  private localEnabled = false;
+  private localUrl = '';
+  private localToken = '';
+  private localPollMs = 300;
+  private localSeq = 0;
+  private localTimer: any = null;
+  /** 本地已投递 / 云端已收到 的同一句话计数，用于「本地先到、云端后到」去重 */
+  private localCounts = new Map<string, { local: number; cloud: number; ts: number }>();
+  private localTs = new Map<string, number>();  // key -> 最近一次本地投递时间
+  private cloudTs = new Map<string, number>();  // key -> 最近一次云端投递时间
+  private lastLocalEventAt = 0;                 // 最近一次本地事件投递时间（本地源健康判据）
+
   /** 设备监听状态: "accountId:deviceId" → DeviceMonitorState */
   private devices: Map<string, DeviceMonitorState> = new Map();
 
@@ -149,6 +162,11 @@ export class ConversationMonitor {
       const intervalSec = Number.isFinite(configuredInterval)
         ? Math.max(1, Math.min(30, configuredInterval)) : 2;
       this.pollInterval = intervalSec * 1000;
+      const le: any = ((config as any).local_events) || {};
+      this.localEnabled = !!(le.enabled && le.url && le.token);
+      this.localUrl = String(le.url || '').replace(/\/$/, '');
+      this.localToken = String(le.token || '');
+      this.localPollMs = Math.max(100, Number(le.poll_ms) || 300);
       const chatRevision = this.chatRevision;
       const chatConfig = await this.configManager.getChatConfig?.().catch(() => null);
       if (chatRevision === this.chatRevision) this.chatEnabled = !!chatConfig?.enabled;
@@ -185,6 +203,8 @@ export class ConversationMonitor {
 
       this.pollingReady = true;
       this.schedulePoll(generation);
+      if (this.localEnabled) this.startLocalPolling(generation);
+      else songloft.log.info('[ConversationMonitor] local_events 未启用，仅云端轮询');
     } catch (e) {
       songloft.log.error('[ConversationMonitor] start error: ' + String(e));
     }
@@ -208,6 +228,10 @@ export class ConversationMonitor {
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.localTimer !== null) {
+      clearTimeout(this.localTimer);
+      this.localTimer = null;
     }
 
     // 清空设备列表：下次 start() 会重新刷新，避免残留旧状态导致
@@ -385,6 +409,93 @@ export class ConversationMonitor {
   }
 
   /** 轮询所有设备，同一设备不重叠，不同设备互不阻塞。 */
+  /** 启动本地事件轮询（默认 300ms，局域网开销可忽略） */
+  private startLocalPolling(generation: number): void {
+    if (this.localTimer !== null) clearTimeout(this.localTimer);
+    const tick = async () => {
+      if (!this.isCurrent(generation) || !this.pollingReady) return;
+      try {
+        await this.pollLocal(generation);
+      } catch (e) {
+        if (isDebugLog()) songloft.log.warn('[ConversationMonitor] local poll error: ' + String(e));
+      }
+      if (this.isCurrent(generation) && this.pollingReady) {
+        this.localTimer = setTimeout(tick, this.localPollMs);
+      }
+    };
+    songloft.log.info('[ConversationMonitor] local_events 已启用 ' + this.localUrl + ' poll=' + this.localPollMs + 'ms');
+    this.localTimer = setTimeout(tick, 0);
+  }
+
+  private static normText(t: string): string {
+    return (t || '').replace(/[\s，。！？,.!?]+/g, '');
+  }
+
+  private findDevice(deviceId: string): DeviceMonitorState | undefined {
+    for (const dm of this.devices.values()) if (dm.deviceId === deviceId) return dm;
+    return undefined;
+  }
+
+  /**
+   * 拉取本地事件并直接投递：问句与回答都在本地事件里，不再等云端记录。
+   * 云端轮询保留，做兜底与对账（同句 20 秒内不重复投递）。
+   */
+  private async pollLocal(generation: number): Promise<void> {
+    const url = this.localUrl + '/events?after=' + this.localSeq + '&wait=0.5';
+    const resp: any = await fetch(url, { headers: { 'X-Watcher-Token': this.localToken } });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = JSON.parse(await resp.text()) as { seq?: number; events?: any[] };
+    if (typeof data.seq === 'number') this.localSeq = Math.max(this.localSeq, data.seq);
+    const events = data.events || [];
+    if (!events.length) return;
+
+    const byDevice = new Map<string, ConversationMessage[]>();
+    for (const e of events) {
+      const dm = this.findDevice(String(e.device_id || ''));
+      if (!dm) continue;
+      if (String(e.kind || 'query') !== 'query') continue; // answer 事件只做展示，不投递
+      const q = String(e.query || '').trim();
+      if (!q) continue;
+      const key = dm.deviceId + '|' + ConversationMonitor.normText(q);
+      const cnt = this.localCounts.get(key);
+      const lastCloud = this.cloudTs.get(key) || 0;
+      if (cnt && cnt.local >= cnt.cloud) continue;          // 计数对齐，本地已投过
+      if (Date.now() - lastCloud < 6000) continue;          // 云端几秒内刚投过，判为同一条
+      this.localTs.set(key, Date.now());
+      this.lastLocalEventAt = Date.now();
+      if (cnt) { cnt.local += 1; cnt.ts = Date.now(); }
+      else this.localCounts.set(key, { local: 1, cloud: 0, ts: Date.now() });
+      const msg: ConversationMessage = {
+        account_id: dm.accountId,
+        device_id: dm.deviceId,
+        device_name: dm.deviceName,
+        message: {
+          request_id: 'local:' + String(e.dialog_id || ''),
+          timestamp_ms: Date.now(),
+          response: { answer: [{ question: q, content: String(e.answer || '') }] },
+        },
+      };
+      const arr = byDevice.get(dm.deviceId) || [];
+      arr.push(msg);
+      byDevice.set(dm.deviceId, arr);
+    }
+
+    for (const [did, arr] of byDevice) {
+      const dm = this.findDevice(did);
+      if (!dm) continue;
+      const q0 = arr[0]?.message?.response?.answer?.[0]?.question || '';
+      const firstEv = events.find((x: any) => String(x.device_id) === did);
+      const lag = firstEv && firstEv.ts ? Math.round(Date.now() - Number(firstEv.ts) * 1000) : -1;
+      songloft.log.info('[ConversationMonitor] local event 命中 ' + dm.deviceName + ' count=' + arr.length + ' lag=' + lag + 'ms q="' + q0.slice(0, 24) + '"');
+      for (const m of arr) this.addMessage(m);
+      await this.notifyCallbacks(arr, () => this.isCurrent(generation, dm));
+      if (this.webhookQueue.length < 32) {
+        this.webhookQueue.push(() => this.triggerWebhooks(dm.accountId, dm.deviceId, dm.deviceName, arr, () => this.isCurrent(generation, dm)));
+        void this.drainWebhooks();
+      }
+    }
+  }
+
   private async pollAll(generation: number): Promise<void> {
     if (!this.isCurrent(generation)) return;
     // 每台设备独立推进，慢设备不阻塞其他音箱；同一设备最多一个任务。
@@ -482,6 +593,30 @@ export class ConversationMonitor {
 
     for (const askMsg of askMessages) {
       if (askMsg.timestamp_ms > dm.lastTimestampMs) {
+        const lq = askMsg.response?.answer?.[0]?.question || '';
+        const lk = dm.deviceId + '|' + ConversationMonitor.normText(lq);
+        const c = lq ? this.localCounts.get(lk) : undefined;
+        // 本地源在 60 秒内投递过 → 以本地为准，云端只推进基线（避免同一条投递两次）
+        if (this.localEnabled && Date.now() - this.lastLocalEventAt < 60000) {
+          if (c) { c.cloud += 1; c.ts = Date.now(); }
+          if (askMsg.timestamp_ms > maxTimestamp) maxTimestamp = askMsg.timestamp_ms;
+          continue;
+        }
+        const lastLocal = this.localTs.get(lk) || 0;
+        if (c && c.cloud < c.local) {
+          c.cloud += 1; c.ts = Date.now();
+          if (askMsg.timestamp_ms > maxTimestamp) maxTimestamp = askMsg.timestamp_ms;
+          continue;
+        }
+        if (lq && Date.now() - lastLocal < 6000) {
+          if (c) { c.cloud += 1; c.ts = Date.now(); }
+          else this.localCounts.set(lk, { local: 0, cloud: 1, ts: Date.now() });
+          if (askMsg.timestamp_ms > maxTimestamp) maxTimestamp = askMsg.timestamp_ms;
+          continue; // 本地 6 秒内已投过同一句，云端只推进基线
+        }
+        if (lq) this.cloudTs.set(lk, Date.now());
+        if (c) { c.cloud += 1; c.ts = Date.now(); }
+        else if (lq) this.localCounts.set(lk, { local: 0, cloud: 1, ts: Date.now() });
         // 构造完整的 ConversationMessage（与 WASM 版一致）
         const convMsg: ConversationMessage = {
           account_id: dm.accountId,

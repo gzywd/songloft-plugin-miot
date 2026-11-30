@@ -195,6 +195,13 @@ export interface PluginConfig {
    * 本地直连（局域网 ubus 桥）配置。启用后控制/查询优先走局域网，
    * 失败自动回退云端 MIoT，行为完全一致。
    */
+  /** 本地语音事件源：直接读音箱本地 ASR 事件，替代 1s 云端轮询（缺失时自动回退轮询） */
+  local_events?: {
+    enabled: boolean;
+    url: string;
+    token: string;
+    poll_ms?: number;
+  };
   local_transport?: {
     enabled: boolean;
     url: string;

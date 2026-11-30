@@ -17,3 +17,8 @@ local-bridge/pass.txt
 local-bridge/devices.json
 local-bridge/logs/
 local-bridge/known_hosts
+local-events/token.txt
+local-events/pass.txt
+local-events/devices.json
+local-events/logs/
+local-events/known_hosts
