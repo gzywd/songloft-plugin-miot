@@ -341,8 +341,11 @@ export class MusicCommandService {
     if (NON_MUSIC_REQUEST.test(query) && !/歌曲|歌手|歌单/.test(query)) {
       const storyPm = this.playlistManagerMap.get(accountId, msg.device_id);
       if (storyPm && storyPm.isPlaying()) {
-        songloft.log.info('[MusicCommandService] 非音乐请求放行：Songloft 在播，先停止推流让位给原厂');
-        void storyPm.stop(true, options.current).catch(() => { });
+        songloft.log.info('[MusicCommandService] 非音乐请求放行：Songloft 在播，清状态让位给原厂');
+        // 只清本地状态（切歌定时器/播放状态），不向设备发 stop：
+        // 原厂 1~2 秒后就会推自己的故事流，自然覆盖我们的歌；
+        // 若发 stop 会正好停在原厂刚起播的内容上（2026-11-30 实测「没反应」）。
+        void storyPm.stop(false, options.current).catch(() => { });
       }
       songloft.log.info(`[MusicCommandService] [Rule] → 非音乐请求放行 query="${query}"`);
       return false;
