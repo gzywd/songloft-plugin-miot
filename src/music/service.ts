@@ -336,7 +336,14 @@ export class MusicCommandService {
     }
 
     // 故事/新闻/播客类请求直接放行：本地检索即使误命中也不抢播，交回小爱自家音源。
+    // 但原厂要播的是自己的长内容，Songloft 若还在推流必须彻底让位（连切歌定时器一起停），
+    // 否则稍后定时器把下一首推上去，会和原厂的故事互相覆盖（2026-11-30《天下》×小葫芦实测）。
     if (NON_MUSIC_REQUEST.test(query) && !/歌曲|歌手|歌单/.test(query)) {
+      const storyPm = this.playlistManagerMap.get(accountId, msg.device_id);
+      if (storyPm && storyPm.isPlaying()) {
+        songloft.log.info('[MusicCommandService] 非音乐请求放行：Songloft 在播，先停止推流让位给原厂');
+        void storyPm.stop(true, options.current).catch(() => { });
+      }
       songloft.log.info(`[MusicCommandService] [Rule] → 非音乐请求放行 query="${query}"`);
       return false;
     }
