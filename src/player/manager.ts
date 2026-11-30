@@ -358,7 +358,7 @@ interface PlaylistSongsCacheEntry {
   sortOrder: string;
 }
 
-const PLAYLIST_SONGS_CACHE_TTL_MS = 1800000;
+const PLAYLIST_SONGS_CACHE_TTL_MS = 86400000;
 const playlistSongsCache = new Map<number, PlaylistSongsCacheEntry>();
 
 export class PlaylistManager {
