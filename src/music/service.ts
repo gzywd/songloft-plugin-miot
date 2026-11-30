@@ -391,6 +391,12 @@ export class MusicCommandService {
     if (result) {
       songloft.log.info(`[MusicCommandService] [Rule] → Matched search: type=${result.command.type} keyword="${result.keyword}" argument="${result.argument}"`);
 
+      // 识别完成即抢停：原厂从 is_final 到开口约 1 秒，这里先静默掉原厂应答，
+      // 避免它先播半句推荐语再被推流截断（实测停掉后原厂不再下发 Speak/Play）。
+      void this.minaService.stopPlayFast(accountId, msg.device_id, options.current, false)
+        .then(ok => songloft.log.info(`[MusicCommandService] Pre-mute stop sent ok=${ok}`))
+        .catch(() => { });
+
       // 执行口令
       const playedSong = await this.executeCommand(result, accountId, msg.device_id);
       if (memoryEnabled && (result.command.type === 'play_song' || result.command.type === 'play_artist') && playedSong) {
