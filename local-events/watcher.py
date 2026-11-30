@@ -25,14 +25,16 @@ ANSWER_GRACE_S = 2.5          # 只有问句、没等到回答时的兜底等待
 MAX_EVENTS = 200
 
 REMOTE_CMD = (
-    'f1=/tmp/mico_aivs_lab/event.log; f2=/tmp/mico_aivs_lab/instruction.log; l1=0; l2=0; while :; do '
+    'f1=/tmp/mico_aivs_lab/event.log; f2=/tmp/mico_aivs_lab/instruction.log; l1=0; l2=0; hot=0; while :; do '
+    'got=0; '
     's1=$(wc -c < "$f1" 2>/dev/null || echo 0); [ "$s1" -lt "$l1" ] && l1=0; '
-    '[ "$s1" -gt "$l1" ] && { tail -c +$((l1+1)) "$f1" 2>/dev/null; l1=$s1; }; '
+    '[ "$s1" -gt "$l1" ] && { tail -c +$((l1+1)) "$f1" 2>/dev/null; l1=$s1; got=1; }; '
     's2=$(wc -c < "$f2" 2>/dev/null || echo 0); [ "$s2" -lt "$l2" ] && l2=0; '
-    '[ "$s2" -gt "$l2" ] && { tail -c +$((l2+1)) "$f2" 2>/dev/null; l2=$s2; }; '
-    'sleep 0.1; done'
+    '[ "$s2" -gt "$l2" ] && { tail -c +$((l2+1)) "$f2" 2>/dev/null; l2=$s2; got=1; }; '
+    'if [ "$got" = 1 ]; then hot=100; fi; '
+    'if [ "$hot" -gt 0 ]; then hot=$((hot-1)); sleep 0.1; else sleep 0.5; fi; '
+    'done'
 )
-
 STATE = {"seq": 0, "events": []}
 LAST_EMIT = {}   # (device, query) -> ts，防同一句被重复发
 LOCK = threading.Lock()
