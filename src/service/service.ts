@@ -188,6 +188,10 @@ export class MinaService {
       const startedAt = Date.now();
       prestop = (async () => {
         try {
+          if (this.shouldSkipStop(accountId, deviceId)) {
+            songloft.log.info(`[MinaService] Pre-stop skipped (recent stop) device=${deviceId}`);
+            return;
+          }
           const stopped = switchMode === 'safe'
             ? (current ? (await client.playerStopGuarded(deviceId, current)) === 'stopped' : await client.playerStop(deviceId))
             : await client.playerStopOnly(deviceId, current);
@@ -226,8 +230,23 @@ export class MinaService {
   /**
    * 停止播放
    */
+  /** 1.2 秒内重复的停止请求直接视为已完成：点歌链路里有两处会各停一次，白等约 1 秒 */
+  private recentStops = new Map<string, number>();
+
+  private shouldSkipStop(accountId: string, deviceId: string): boolean {
+    const key = String(accountId) + ':' + String(deviceId);
+    const last = this.recentStops.get(key) || 0;
+    if (Date.now() - last < 1200) return true;
+    this.recentStops.set(key, Date.now());
+    return false;
+  }
+
   async stopPlay(accountId: string, deviceId: string, current?: () => boolean): Promise<boolean> {
     if (current?.() === false) return false;
+    if (this.shouldSkipStop(accountId, deviceId)) {
+      songloft.log.info('[MinaService] stopPlay skipped (recent stop)');
+      return true;
+    }
     this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
@@ -250,6 +269,10 @@ export class MinaService {
    */
   async stopPlayFast(accountId: string, deviceId: string, current?: () => boolean, pauseFirst = false): Promise<boolean> {
     if (current?.() === false) return false;
+    if (this.shouldSkipStop(accountId, deviceId)) {
+      songloft.log.info('[MinaService] stopPlayFast skipped (recent stop)');
+      return true;
+    }
     this.interruptions.delete(this.playbackKey(accountId, deviceId));
     const client = this.getClient(accountId);
     if (!client) return false;
