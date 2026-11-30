@@ -7,7 +7,7 @@
 
 只读：不向设备写任何文件、不执行任何控制命令。
 """
-import codecs, json, os, re, socket, subprocess, threading, time
+import codecs, json, os, re, socket, subprocess, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -16,7 +16,11 @@ TOKEN_FILE = os.path.join(BASE, "token.txt")
 PASS_FILE = os.path.join(BASE, "pass.txt")
 LOG = os.path.join(BASE, "logs", "watcher.log")
 PORT = int(os.environ.get("WATCHER_PORT", "18941"))
+PUSH_FILE = os.path.join(BASE, "push_url.txt")
+DEFAULT_PUSH = "http://127.0.0.1:58091/api/v1/jsplugin/miot/local-events/push"
 REMOTE_LOG = "/tmp/mico_aivs_lab/event.log"
+PUSH_Q = []
+PUSH_LOCK = threading.Lock()
 ANSWER_GRACE_S = 2.5          # 只有问句、没等到回答时的兜底等待
 MAX_EVENTS = 200
 
@@ -153,8 +157,51 @@ class DeviceStream(threading.Thread):
             if len(STATE["events"]) > MAX_EVENTS:
                 STATE["events"] = STATE["events"][-MAX_EVENTS:]
         log("EVENT[%s] %s %s | %s" % (kind, d["device_name"], d["dialog_id"][:8], d["query"][:40]))
+        if kind == "query":
+            with PUSH_LOCK:
+                PUSH_Q.append(item)
+                del PUSH_Q[:-100]
         if kind == "answer":
             self.dialogs.pop(d["dialog_id"], None)
+
+def push_worker():
+    """把事件主动推给 Songloft 插件；失败进队列重试，最多保留 100 条。"""
+    url = DEFAULT_PUSH
+    try:
+        if os.path.exists(PUSH_FILE):
+            u = open(PUSH_FILE, encoding="utf-8").read().strip()
+            if u:
+                url = u
+    except Exception:
+        pass
+    tok = open(TOKEN_FILE, encoding="utf-8").read().strip()
+    while True:
+        item = None
+        with PUSH_LOCK:
+            if PUSH_Q:
+                item = PUSH_Q.pop(0)
+        if item is None:
+            time.sleep(0.2)
+            continue
+        body = json.dumps(item, ensure_ascii=False).encode()
+        ok = False
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, data=body, headers={
+                    "Content-Type": "application/json", "X-Watcher-Token": tok})
+                urllib.request.urlopen(req, timeout=3).read()
+                ok = True
+                break
+            except Exception as e:
+                if attempt == 2:
+                    log("push fail %s: %s" % (item.get("query", "")[:20], e))
+                time.sleep(0.5)
+        if not ok:
+            with PUSH_LOCK:
+                PUSH_Q.insert(0, item)
+                del PUSH_Q[100:]
+            time.sleep(2)
+
 
 class H(BaseHTTPRequestHandler):
     server_version = "miot-event-watcher/1.0"
@@ -189,7 +236,8 @@ def main():
     TOKEN = open(TOKEN_FILE, encoding="utf-8").read().strip()
     for did, d in DEV.items():
         DeviceStream(did, d).start()
-    log("listen %d, devices=%d" % (PORT, len(DEV)))
+    threading.Thread(target=push_worker, daemon=True).start()
+    log("listen %d, devices=%d, push=%s" % (PORT, len(DEV), DEFAULT_PUSH))
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 if __name__ == "__main__":

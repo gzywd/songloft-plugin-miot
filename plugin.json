@@ -23,7 +23,8 @@
     "websocket"
   ],
   "publicPaths": [
-    "/dlna"
+    "/dlna",
+    "/local-events/push"
   ],
   "updateUrl": "https://raw.githubusercontent.com/gzywd/songloft-plugin-miot/main/plugin.json",
   "download_url": "https://github.com/gzywd/songloft-plugin-miot/releases/latest/download/miot.jsplugin.zip",

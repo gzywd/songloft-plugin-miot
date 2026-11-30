@@ -195,17 +195,21 @@ export class ConversationMonitor {
       // 基线只能由首轮 poll 从服务端返回值建立；若等到第一个 tick（间隔可配到 30s），
       // 这段窗口内发生的对话会被吞进基线而不投递。提前做掉，把窗口压到一次请求的时间。
       // 独立 try/catch：建基线失败绝不能阻止下面的定时器安装，否则监听彻底不工作
-      try {
-        await this.pollAll(generation);
-      } catch (e) {
-        songloft.log.warn('[ConversationMonitor] Initial priming failed: ' + String(e));
+      if (!this.localEnabled) {
+        try {
+          await this.pollAll(generation);
+        } catch (e) {
+          songloft.log.warn('[ConversationMonitor] Initial priming failed: ' + String(e));
+        }
+      } else {
+        songloft.log.info('[ConversationMonitor] 本地事件源启用：云端对话轮询已完全关闭');
       }
       // 建基线期间可能被 stop()
       if (!this.isCurrent(generation)) return;
 
       this.pollingReady = true;
       this.schedulePoll(generation);
-      if (this.localEnabled) this.startLocalPolling(generation);
+      if (this.localEnabled) songloft.log.info('[ConversationMonitor] 本地事件源：由 watcher 主动推送，插件不轮询');
       else songloft.log.info('[ConversationMonitor] local_events 未启用，仅云端轮询');
     } catch (e) {
       songloft.log.error('[ConversationMonitor] start error: ' + String(e));
@@ -396,32 +400,10 @@ export class ConversationMonitor {
       this.pollTimer = null;
     }
 
-    // 本地事件源健康（15 秒内有成功拉取）时暂停云端轮询：请求量降为 0，
-    // 只保留每秒一次的健康检查；一旦失效立刻恢复轮询并重建基线。
-    if (this.localEnabled) {
-      const healthy = Date.now() - this.localHealthyAt < 15000;
-      if (healthy) {
-        if (!this.localWasHealthy) {
-          this.localWasHealthy = true;
-          songloft.log.info('[ConversationMonitor] 本地源健康，暂停云端轮询');
-        }
-        this.pollTimer = setTimeout(() => {
-          this.pollTimer = null;
-          this.schedulePoll(generation);
-        }, 1000);
-        return;
-      }
-      if (this.localWasHealthy) {
-        this.localWasHealthy = false;
-        for (const dm of this.devices.values()) {
-          dm.primed = false;
-          dm.nextPollAt = 0;
-          dm.retryDelayMs = 0;
-          dm.idleDelayMs = 0;
-        }
-        songloft.log.warn('[ConversationMonitor] 本地源中断，恢复云端轮询并重建基线');
-      }
-    }
+    // 本地事件源启用后，对话完全走本地事件：不再轮询云端，也不再保留健康检查定时器。
+    // 事件源异常由 full-healthcheck 的 miot-event-watcher 段负责发现。
+    if (this.localEnabled) return;
+
     let nextPollAt = Infinity;
     for (const dm of this.devices.values()) {
       if (dm.isRunning && !this.inFlight.has(this.makeKey(dm.accountId, dm.deviceId))) {
@@ -438,24 +420,6 @@ export class ConversationMonitor {
   }
 
   /** 轮询所有设备，同一设备不重叠，不同设备互不阻塞。 */
-  /** 启动本地事件轮询（默认 300ms，局域网开销可忽略） */
-  private startLocalPolling(generation: number): void {
-    if (this.localTimer !== null) clearTimeout(this.localTimer);
-    const tick = async () => {
-      if (!this.isCurrent(generation) || !this.pollingReady) return;
-      try {
-        await this.pollLocal(generation);
-      } catch (e) {
-        if (isDebugLog()) songloft.log.warn('[ConversationMonitor] local poll error: ' + String(e));
-      }
-      if (this.isCurrent(generation) && this.pollingReady) {
-        this.localTimer = setTimeout(tick, this.localPollMs);
-      }
-    };
-    songloft.log.info('[ConversationMonitor] local_events 已启用 ' + this.localUrl + ' poll=' + this.localPollMs + 'ms');
-    this.localTimer = setTimeout(tick, 0);
-  }
-
   private static normText(t: string): string {
     return (t || '').replace(/[\s，。！？,.!?]+/g, '');
   }
@@ -466,64 +430,48 @@ export class ConversationMonitor {
   }
 
   /**
-   * 拉取本地事件并直接投递：问句与回答都在本地事件里，不再等云端记录。
-   * 云端轮询保留，做兜底与对账（同句 20 秒内不重复投递）。
+   * 接收音箱事件源「主动推送」的一条对话（不再轮询）。
+   * 返回 true 表示投递成功或无需投递；false 表示设备未知/未启用。
    */
-  private async pollLocal(generation: number): Promise<void> {
-    const url = this.localUrl + '/events?after=' + this.localSeq + '&wait=0.25';
-    const resp: any = await fetch(url, { headers: { 'X-Watcher-Token': this.localToken } });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    this.localHealthyAt = Date.now();
-    const data = JSON.parse(await resp.text()) as { seq?: number; events?: any[] };
-    if (typeof data.seq === 'number') this.localSeq = Math.max(this.localSeq, data.seq);
-    const events = data.events || [];
-    if (!events.length) return;
+  async ingestLocalEvent(ev: any): Promise<boolean> {
+    if (!this.enabled || !this.localEnabled) return false;
+    if (String(ev?.kind || 'query') !== 'query') return true; // 回答事件只展示，不投递
+    const q = String(ev?.query || '').trim();
+    if (!q) return false;
+    const dm = this.findDevice(String(ev?.device_id || ''));
+    if (!dm) return false;
 
-    const byDevice = new Map<string, ConversationMessage[]>();
-    for (const e of events) {
-      const dm = this.findDevice(String(e.device_id || ''));
-      if (!dm) continue;
-      if (String(e.kind || 'query') !== 'query') continue; // answer 事件只做展示，不投递
-      const q = String(e.query || '').trim();
-      if (!q) continue;
-      const key = dm.deviceId + '|' + ConversationMonitor.normText(q);
-      const cnt = this.localCounts.get(key);
-      const lastCloud = this.cloudTs.get(key) || 0;
-      if (cnt && cnt.local >= cnt.cloud) continue;          // 计数对齐，本地已投过
-      if (Date.now() - lastCloud < 6000) continue;          // 云端几秒内刚投过，判为同一条
-      this.localTs.set(key, Date.now());
-      this.lastLocalEventAt = Date.now();
-      if (cnt) { cnt.local += 1; cnt.ts = Date.now(); }
-      else this.localCounts.set(key, { local: 1, cloud: 0, ts: Date.now() });
-      const msg: ConversationMessage = {
-        account_id: dm.accountId,
-        device_id: dm.deviceId,
-        device_name: dm.deviceName,
-        message: {
-          request_id: 'local:' + String(e.dialog_id || ''),
-          timestamp_ms: Date.now(),
-          response: { answer: [{ question: q, content: String(e.answer || '') }] },
-        },
-      };
-      const arr = byDevice.get(dm.deviceId) || [];
-      arr.push(msg);
-      byDevice.set(dm.deviceId, arr);
+    const key = dm.deviceId + '|' + ConversationMonitor.normText(q);
+    const cnt = this.localCounts.get(key);
+    if (cnt && cnt.local >= cnt.cloud) {
+      if (isDebugLog()) songloft.log.info('[ConversationMonitor] push skip dup key=' + key.slice(0, 50));
+      return true;
     }
+    if (cnt) { cnt.local += 1; cnt.ts = Date.now(); }
+    else this.localCounts.set(key, { local: 1, cloud: 0, ts: Date.now() });
+    this.localTs.set(key, Date.now());
+    this.lastLocalEventAt = Date.now();
 
-    for (const [did, arr] of byDevice) {
-      const dm = this.findDevice(did);
-      if (!dm) continue;
-      const q0 = arr[0]?.message?.response?.answer?.[0]?.question || '';
-      const firstEv = events.find((x: any) => String(x.device_id) === did);
-      const lag = firstEv && firstEv.ts ? Math.round(Date.now() - Number(firstEv.ts) * 1000) : -1;
-      songloft.log.info('[ConversationMonitor] local event 命中 ' + dm.deviceName + ' count=' + arr.length + ' lag=' + lag + 'ms q="' + q0.slice(0, 24) + '"');
-      for (const m of arr) this.addMessage(m);
-      await this.notifyCallbacks(arr, () => this.isCurrent(generation, dm));
-      if (this.webhookQueue.length < 32) {
-        this.webhookQueue.push(() => this.triggerWebhooks(dm.accountId, dm.deviceId, dm.deviceName, arr, () => this.isCurrent(generation, dm)));
-        void this.drainWebhooks();
-      }
+    const msg: ConversationMessage = {
+      account_id: dm.accountId,
+      device_id: dm.deviceId,
+      device_name: dm.deviceName,
+      message: {
+        request_id: 'local:' + String(ev?.dialog_id || ''),
+        timestamp_ms: Number(ev?.ts ? Number(ev.ts) * 1000 : Date.now()),
+        response: { answer: [{ question: q, content: String(ev?.answer || '') }] },
+      },
+    };
+    const arr = [msg];
+    const gen = this.generation;
+    this.addMessage(msg);
+    songloft.log.info('[ConversationMonitor] 收到推送 ' + dm.deviceName + ' q="' + q.slice(0, 24) + '"');
+    await this.notifyCallbacks(arr, () => this.isCurrent(gen, dm));
+    if (this.webhookQueue.length < 32) {
+      this.webhookQueue.push(() => this.triggerWebhooks(dm.accountId, dm.deviceId, dm.deviceName, arr, () => this.isCurrent(gen, dm)));
+      void this.drainWebhooks();
     }
+    return true;
   }
 
   private async pollAll(generation: number): Promise<void> {

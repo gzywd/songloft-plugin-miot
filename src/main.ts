@@ -5,7 +5,7 @@ import { PlaybackCoordinator } from './playback/coordinator';
 import { VoiceDispatcher } from './voicecmd/dispatcher';
 import { chatBody, registerChatHandlers } from './handlers/chat';
 import { WS_CHAT_PATH, handleChatWebSocket } from './ws/chat-stream';
-import { createRouter, parseQuery } from '@songloft/plugin-sdk';
+import { createRouter, parseQuery, jsonResponse } from '@songloft/plugin-sdk';
 import type { HTTPRequest, HTTPResponse, WebSocketRequest, InboundWebSocket } from '@songloft/plugin-sdk';
 import { ConfigManager } from './config/manager';
 import { setLocalTransport } from './mina/client';
@@ -124,6 +124,33 @@ async function onInit(): Promise<void> {
   setLocalTransport(pluginConfig.local_transport);
 
   conversationMonitor = new ConversationMonitor(accountManager, configManager);
+
+  // 音箱事件源主动推送对话（不轮询）：POST /local-events/push
+  router.post('/local-events/push', async (req: HTTPRequest) => {
+    try {
+      const cfg = await configManager.getConfig();
+      const le: any = (cfg as any).local_events || {};
+      const hdrs = (req.headers || {}) as Record<string, string>;
+      let token = '';
+      for (const k of Object.keys(hdrs)) {
+        if (k.toLowerCase() === 'x-watcher-token') { token = hdrs[k]; break; }
+      }
+      if (!le.enabled || !le.token || token !== le.token) {
+        return jsonResponse({ success: false, error: 'unauthorized' }, 401);
+      }
+      let body: any = {};
+      if (req.body) {
+        const str = typeof req.body === 'string'
+          ? req.body
+          : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array));
+        body = JSON.parse(str);
+      }
+      const ok = conversationMonitor ? await conversationMonitor.ingestLocalEvent(body) : false;
+      return jsonResponse({ success: true, delivered: ok });
+    } catch (e: any) {
+      return jsonResponse({ success: false, error: String(e && e.message ? e.message : e) }, 500);
+    }
+  });
   // 注入对话推送依赖（WebSocket 订阅端点 /conversation/ws 使用）
   initConversationStream(conversationMonitor);
   const aiClient = new AIClient();
