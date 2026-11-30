@@ -440,6 +440,8 @@ export class IndexingManager {
   private playlists: IndexedPlaylist[] = [];
   private playlistSongsCache: Map<number, CachedPlaylistSong[]> = new Map();
   private lastRefreshTime: number = 0;
+  /** 上次索引内容签名：只有内容真变了才让歌单缓存失效 */
+  private lastContentSignature: string = '';
   private isRefreshing: boolean = false;
   private indexReady: boolean = false;
   private lastStandaloneRefreshTime: number = 0;
@@ -686,7 +688,18 @@ export class IndexingManager {
       this.playlists = newPlaylists;
       this.songs = newSongs;
       this.lastRefreshTime = Date.now();
-    bumpIndexRevision();
+      // 只有歌单/歌曲内容真的变化才提升版本号：单纯刷新时间不动缓存，
+      // 否则每次定时刷新都会让点歌白白多花约 1 秒重拉歌单。
+      const sig = [
+        newSongs.length,
+        newSongs.length ? (newSongs[0] as any).id : 0,
+        newSongs.length ? (newSongs[newSongs.length - 1] as any).id : 0,
+        newPlaylists.map(pl => pl.id + ':' + pl.songCount).join(','),
+      ].join('|');
+      if (sig !== this.lastContentSignature) {
+        this.lastContentSignature = sig;
+        bumpIndexRevision();
+      }
       this.indexReady = true;
 
       // 已删除的歌单立刻从缓存里剪掉。改成增量提交后缓存不再被整体替换，若只等轮次收尾
