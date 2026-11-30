@@ -245,6 +245,11 @@ export class MusicCommandService {
 
   /** 本地检索结果缓存：同一句点歌 10 分钟内不再重复扫索引（首次约 3 秒，命中后 <5ms） */
   private localSearchCache = new Map<string, { cand: SongSearchCandidate; ts: number }>();
+  /** 设备 → 账号 映射缓存：原来每次点歌都要遍历账号+设备（宿主存储往返，实测约 0.9s） */
+  private deviceAccountCache = new Map<string, string>();
+  private configCache: { v: any; ts: number } | null = null;
+  /** 同一句正在进行的本地检索，避免预热与正式搜索重复跑 */
+  private inflightLocalSearch = new Map<string, Promise<SongSearchCandidate | null>>();
   private memoryService: MemoryService;
   private groupCoordinator?: GroupCoordinator;
   private memoryInitialized: boolean = false;
@@ -357,7 +362,7 @@ export class MusicCommandService {
 
     let memoryEnabled = false;
     try {
-      const pluginConfig = await this.configManager.getConfig();
+      const pluginConfig = await this.getConfigCached();
       memoryEnabled = pluginConfig.voice_memory_enabled;
       await this.memoryService.setMaxRecords(pluginConfig.voice_memory_max_records);
       if (options.current?.() === false) return false;
@@ -1324,7 +1329,9 @@ export class MusicCommandService {
     // 打断音箱当前播报（停止播放），不在此处播放 TTS 提示。
     // safe 模式沿用 pause+stop；其余模式只发 stop，省一次云端往返（约 1 秒）。
     let earlyConfig: any = {};
-    try { earlyConfig = await this.configManager.getConfig(); } catch { earlyConfig = {}; }
+    try { earlyConfig = await this.getConfigCached(); } catch { earlyConfig = {}; }
+    // 预热本地检索：在等原厂停播的这段时间里并行查索引（结果进缓存，正式搜索直接命中）
+    if (!forceExternal) void this.findLocalSongCandidate(searchTerm).catch(() => null);
     // skip 模式：小爱的那句回复通常已经说完（消息记录里带着 answer），
     // 再发一次 stop 纯浪费 1 秒，直接略过。
     const switchMode = String(earlyConfig.song_switch_mode || 'parallel');
@@ -1336,7 +1343,7 @@ export class MusicCommandService {
       }
     }
 
-    const config = await this.configManager.getConfig();
+    const config = await this.getConfigCached();
     const hint = this.buildExternalSearchHint(songName, artist);
     const priority = this.normalizeSearchPriority(config.search_priority);
     // warn 级：这是搜歌链路的入口锚点。插件日志默认都是 info，而宿主 log level 常被设为
@@ -1525,7 +1532,7 @@ export class MusicCommandService {
     try {
       const devices = await this.configManager.getDevices(accountId);
       // 立体声配对的两台其实是一套左右声道：全屋时只推一台，否则会重复出声、进度还打架
-      const cfg: any = await this.configManager.getConfig();
+      const cfg: any = await this.getConfigCached();
       const pairs: string[][] = Array.isArray(cfg?.stereo_pairs) ? cfg.stereo_pairs : [];
       const exclude: string[] = Array.isArray(cfg?.whole_home_exclude) ? cfg.whole_home_exclude : [];
       const skip = new Set<string>();
@@ -1822,7 +1829,27 @@ export class MusicCommandService {
     }
   }
 
-  private async findLocalSongCandidate(searchTerm: string): Promise<SongSearchCandidate | null> {
+  /** 5 秒内复用配置：一次点歌链路里原来要读 2~3 次宿主存储，每次约 0.5 秒 */
+  private async getConfigCached(): Promise<any> {
+    const now = Date.now();
+    if (this.configCache && now - this.configCache.ts < 5000) return this.configCache.v;
+    const v = await this.configManager.getConfig();
+    this.configCache = { v, ts: now };
+    return v;
+  }
+
+  private findLocalSongCandidate(searchTerm: string): Promise<SongSearchCandidate | null> {
+    const inflightKey = searchTerm.trim().toLowerCase();
+    const running = this.inflightLocalSearch.get(inflightKey);
+    if (running) return running;
+    const p = this.findLocalSongCandidateInner(searchTerm).finally(() => {
+      this.inflightLocalSearch.delete(inflightKey);
+    });
+    this.inflightLocalSearch.set(inflightKey, p);
+    return p;
+  }
+
+  private async findLocalSongCandidateInner(searchTerm: string): Promise<SongSearchCandidate | null> {
     const cacheKey = searchTerm.trim().toLowerCase();
     const cached = this.localSearchCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < 600000) {
@@ -2367,7 +2394,7 @@ export class MusicCommandService {
       songloft.log.warn('[MusicCommandService] Failed to interrupt broadcast: ' + String(e));
     }
 
-    const config = await this.configManager.getConfig();
+    const config = await this.getConfigCached();
     if (config.interrupt_tts_hint_enabled) {
       const text = config.interrupt_tts_hint_text || '正在搜索，请稍候';
       try {
@@ -2386,10 +2413,13 @@ export class MusicCommandService {
    * 遍历所有账号的设备列表，找到包含该 deviceId 的账号
    */
   private async findAccountForDevice(deviceId: string): Promise<string | null> {
+    const hit = this.deviceAccountCache.get(deviceId);
+    if (hit) return hit;
     const accounts = await this.accountManager.getAccounts();
     for (const acc of accounts) {
       const devices = await this.configManager.getDevices(acc.id);
       if (devices.some(d => d.device_id === deviceId)) {
+        this.deviceAccountCache.set(deviceId, acc.id);
         return acc.id;
       }
     }
