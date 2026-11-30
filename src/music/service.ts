@@ -1340,14 +1340,14 @@ export class MusicCommandService {
     if (!forceExternal) void this.findLocalSongCandidate(searchTerm).catch(() => null);
     // skip 模式：小爱的那句回复通常已经说完（消息记录里带着 answer），
     // 再发一次 stop 纯浪费 1 秒，直接略过。
+    // 其余模式不再 await：stop 命令先发出，搜索同时开跑，只把回执留给 TTS 提示等。
     const switchMode = String(earlyConfig.song_switch_mode || 'parallel');
-    if (switchMode !== 'skip') {
-      try {
-        await this.minaService.stopPlayFast(accountId, deviceId, undefined, switchMode === 'safe');
-      } catch (e) {
+    const stopTask: Promise<boolean> = switchMode === 'skip'
+      ? Promise.resolve(true)
+      : this.minaService.stopPlayFast(accountId, deviceId, undefined, switchMode === 'safe').catch((e) => {
         songloft.log.warn('[MusicCommandService] Failed to interrupt broadcast: ' + String(e));
-      }
-    }
+        return false;
+      });
 
     const config = await this.getConfigCached();
     const hint = this.buildExternalSearchHint(songName, artist);
@@ -1383,6 +1383,8 @@ export class MusicCommandService {
 
     const ttsTask = async (): Promise<void> => {
       if (!ttsHintEnabled) return;
+      // 只等停播回执，不等搜索：TTS 若早于 stop 到达会被自己停掉。
+      await stopTask;
       // 300ms 延迟在此处可能导致 TTS 晚于 play-url 到达音箱，
       // 使 TTS"正在搜索"覆盖歌曲播放。去掉可恢复正确时序，
       // 但打断后立即播 TTS 是否被吞需验证，原作者自行决策。

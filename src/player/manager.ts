@@ -358,7 +358,7 @@ interface PlaylistSongsCacheEntry {
   sortOrder: string;
 }
 
-const PLAYLIST_SONGS_CACHE_TTL_MS = 300000;
+const PLAYLIST_SONGS_CACHE_TTL_MS = 1800000;
 const playlistSongsCache = new Map<number, PlaylistSongsCacheEntry>();
 
 export class PlaylistManager {
@@ -687,7 +687,8 @@ export class PlaylistManager {
       return false;
     }
 
-    await this.persistState();
+    // 持久化只记录续播锚点，不必卡住点歌返回：出声已完成，写库慢不该拖成功回执。
+    void this.persistState().catch(() => { });
 
     songloft.log.info(`[PlaylistManager] Playlist started from song id=${songId} playlistId=${playlistId} index=${startIndex} mode=${this.playMode} total=${this.songs.length}`);
     return true;
