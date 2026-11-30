@@ -7,6 +7,7 @@
 import { ConfigManager, playlistProgressScope } from '../config/manager';
 import { MinaService } from '../service/service';
 import { URLBuilder, playbackOptionsOf, playbackOptionsFromConfig } from './url_builder';
+import { getIndexRevision } from '../utils/index_revision';
 import { hasLostDeviceMedia, isDeviceIdle, isDeviceStatusKnown } from '../playback/device_state';
 import { getHostBaseUrl, callHostAPI } from '../utils/http';
 import { isDebugLog } from '../utils/debug';
@@ -349,6 +350,17 @@ interface PlaylistSongsResponse {
  * PlaylistManager - 管理单个设备的歌单播放
  * 实现播放状态机、播放模式切换、定时切歌
  */
+interface PlaylistSongsCacheEntry {
+  songs: any[];
+  ts: number;
+  revision: number;
+  sortBy: string;
+  sortOrder: string;
+}
+
+const PLAYLIST_SONGS_CACHE_TTL_MS = 300000;
+const playlistSongsCache = new Map<number, PlaylistSongsCacheEntry>();
+
 export class PlaylistManager {
   private accountId: string;
   private deviceId: string;
@@ -1732,6 +1744,16 @@ export class PlaylistManager {
       songloft.log.warn(`[PlaylistManager] loadPlaylistSongs: getById for sort failed playlistId=${playlistId}: ${String(e)}`);
     }
 
+    // 歌单歌曲缓存：同一歌单 + 同一索引版本 + 同一排序，5 分钟内直接复用（省约 1.1 秒）
+    const cached = playlistSongsCache.get(playlistId);
+    if (cached && cached.revision === getIndexRevision() && cached.sortBy === sortBy &&
+      cached.sortOrder === sortOrder && Date.now() - cached.ts < PLAYLIST_SONGS_CACHE_TTL_MS) {
+      this.songs = cached.songs.slice();
+      this.totalSongs = this.songs.length;
+      songloft.log.info(`[PlaylistManager] loadPlaylistSongs cache hit playlistId=${playlistId} songs=${this.songs.length}`);
+      return true;
+    }
+
     const attempt = async (retry: boolean): Promise<boolean> => {
       try {
         const songs = await songloft.playlists.getSongs(playlistId, { limit: 100000, sort: sortBy, order: sortOrder } as any);
@@ -1744,6 +1766,10 @@ export class PlaylistManager {
         if (isCurrent?.() === false) return false;
         this.songs = songs as any;
         this.totalSongs = songs.length;
+        playlistSongsCache.set(playlistId, {
+          songs: (songs as any[]).slice(), ts: Date.now(), revision: getIndexRevision(),
+          sortBy, sortOrder,
+        });
         return songs.length > 0;
       } catch (e) {
         songloft.log.error(`[PlaylistManager] loadPlaylistSongs exception playlistId=${playlistId}${retry ? ' (retry)' : ''}: ${String(e)}`);

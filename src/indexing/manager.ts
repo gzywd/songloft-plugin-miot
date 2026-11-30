@@ -5,6 +5,7 @@
 
 import { segmentQuery, toPinyin } from './segmenter';
 import { traditionalToSimplifiedMap } from '../data/traditional-to-simplified-map';
+import { bumpIndexRevision } from '../utils/index_revision';
 
 // ===== 类型定义 =====
 
@@ -685,6 +686,7 @@ export class IndexingManager {
       this.playlists = newPlaylists;
       this.songs = newSongs;
       this.lastRefreshTime = Date.now();
+    bumpIndexRevision();
       this.indexReady = true;
 
       // 已删除的歌单立刻从缓存里剪掉。改成增量提交后缓存不再被整体替换，若只等轮次收尾
