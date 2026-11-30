@@ -8,6 +8,7 @@ import { WS_CHAT_PATH, handleChatWebSocket } from './ws/chat-stream';
 import { createRouter, parseQuery } from '@songloft/plugin-sdk';
 import type { HTTPRequest, HTTPResponse, WebSocketRequest, InboundWebSocket } from '@songloft/plugin-sdk';
 import { ConfigManager } from './config/manager';
+import { setLocalTransport } from './mina/client';
 import { AccountManager } from './account/manager';
 import { AuthService } from './auth/service';
 import { MinaService } from './service/service';
@@ -118,6 +119,9 @@ async function onInit(): Promise<void> {
 
   // 同步调试日志开关到 debug 模块缓存（热路径同步读取，不能每 tick await 配置）
   setDebugLog(pluginConfig.debug_log_enabled ?? false);
+
+  // 局域网直连（可选）：控制/查询先走本地桥，失败自动回退云端
+  setLocalTransport(pluginConfig.local_transport);
 
   conversationMonitor = new ConversationMonitor(accountManager, configManager);
   // 注入对话推送依赖（WebSocket 订阅端点 /conversation/ws 使用）

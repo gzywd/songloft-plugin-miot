@@ -33,6 +33,24 @@ const PAUSE_VERIFY_ATTEMPTS = 2;
 const PAUSE_VERIFY_DELAY_MS = 700;
 
 const UBUS_TIMEOUT_MS = 5000;
+
+/**
+ * 局域网直连配置（由 main.ts 从插件配置注入）。
+ * 只影响 doUbusRequest 的控制/查询链路，鉴权、设备列表、搜歌仍走云端。
+ */
+export interface LocalTransportConfig {
+  enabled?: boolean;
+  url?: string;
+  token?: string;
+  timeout_ms?: number;
+}
+let localTransport: LocalTransportConfig | null = null;
+let localFailStreak = 0;
+export function setLocalTransport(cfg?: LocalTransportConfig | null): void {
+  localTransport = cfg && cfg.enabled && cfg.url && cfg.token ? cfg : null;
+  localFailStreak = 0;
+  songloft.log.info('[MinaClient] local_transport ' + (localTransport ? 'enabled ' + localTransport.url : 'disabled'));
+}
 const STATUS_INTERVAL_MS = 5000;
 const STATUS_MIN_INTERVAL_MS = 3000;
 const STATUS_TAIL_INTERVAL_MS = 1000;
@@ -832,7 +850,51 @@ export class MinaHTTPClient {
     }
   }
 
+  /**
+   * 局域网直连：把一次 ubus 调用交给本地桥（NAS 上 ssh → 音箱 ubus）。
+   * 任何失败都返回 null，由调用方回退云端，不改变上层语义。
+   */
+  private async tryLocalUbus(deviceId: string, method: string, path: string, message: Record<string, unknown>): Promise<UbusResponse | null> {
+    const cfg = localTransport;
+    if (!cfg || !cfg.url || !cfg.token) return null;
+    const ctrl: any = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, cfg.timeout_ms || 1200) : null;
+    try {
+      const resp: any = await fetch(cfg.url.replace(/\/$/, '') + '/ubus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': cfg.token },
+        body: JSON.stringify({ deviceId, method, path, message }),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const text: string = await resp.text();
+      if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + String(text).slice(0, 100));
+      const json = JSON.parse(text) as { ok?: boolean; data?: unknown; ms?: number };
+      if (!json || json.ok !== true) throw new Error('bridge returned not-ok');
+      if (localFailStreak > 0) {
+        songloft.log.info('[MinaClient] local_transport 恢复');
+        localFailStreak = 0;
+      }
+      if (isDebugLog()) {
+        songloft.log.info('[MinaClient] local ' + path + '.' + method + ' ' + String(json.ms) + 'ms');
+      }
+      return { code: 0, message: 'local-bridge', data: json.data };
+    } catch (e) {
+      localFailStreak += 1;
+      if (localFailStreak === 1 || localFailStreak % 20 === 0) {
+        songloft.log.warn('[MinaClient] local_transport 失败，回退云端: ' + String(e) + '（连续 ' + localFailStreak + ' 次）');
+      }
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async doUbusRequest(deviceId: string, method: string, path: string, message: Record<string, unknown>, logLabel = '', isCurrent?: () => boolean, preserveErrors = false): Promise<UbusResponse | null> {
+    const local = await this.tryLocalUbus(deviceId, method, path, message);
+    if (local) {
+      if (isCurrent?.() === false) return null;
+      return local;
+    }
     const apiUrl = `${MINA_API_BASE_URL}/remote/ubus`;
     const requestId = this.generateRequestId();
 

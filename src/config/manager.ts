@@ -95,6 +95,7 @@ function defaultPluginConfig(): PluginConfig {
     play_announcement_delay: 3,
     play_announcement_scope: 'voice',
     conversation_poll_interval: 2,
+    local_transport: { enabled: false, url: 'http://127.0.0.1:18940', token: '', timeout_ms: 1200 },
     debug_log_enabled: false,
     smart_resume_timeout: 30,
     auto_continue_mode: 'library',

@@ -2,6 +2,7 @@
 // 翻译自 Go 源码: plugins/songloft-plugin-xiaomi/handlers/config_handler.go
 
 import { jsonResponse } from '@songloft/plugin-sdk';
+import { setLocalTransport } from '../mina/client';
 import type { Router, HTTPRequest } from '@songloft/plugin-sdk';
 import { ConfigManager } from '../config/manager';
 import { ConversationMonitor } from '../conversation/monitor';
@@ -420,6 +421,7 @@ export function registerConfigHandlers(
       }
 
       await configManager.saveConfig(config);
+      setLocalTransport(config.local_transport);
       if (body.hourly_chime_resume_enabled === false) {
         voiceEngine.cancelHourlyResumes();
       }

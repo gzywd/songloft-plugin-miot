@@ -191,6 +191,16 @@ export interface PluginConfig {
   play_announcement_delay: number;
   play_announcement_scope: 'voice' | 'all';
   conversation_poll_interval: number;
+  /**
+   * 本地直连（局域网 ubus 桥）配置。启用后控制/查询优先走局域网，
+   * 失败自动回退云端 MIoT，行为完全一致。
+   */
+  local_transport?: {
+    enabled: boolean;
+    url: string;
+    token: string;
+    timeout_ms?: number;
+  };
   debug_log_enabled?: boolean; // 调试日志开关，默认 false（覆盖会话轮询与音箱推流诊断日志）
   smart_resume_timeout: number;
   /** 队列播完后的行为：off 停止 / same 本歌单随机循环 / library 转主库随机 */
