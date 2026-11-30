@@ -26,6 +26,7 @@ MAX_EVENTS = 200
 
 REMOTE_CMD = (
     'f1=/tmp/mico_aivs_lab/event.log; f2=/tmp/mico_aivs_lab/instruction.log; l1=0; l2=0; hot=0; while :; do '
+    'P=/tmp/mico_aivs_lab/.follow.pid; if [ -f $P ]; then o=$(cat $P 2>/dev/null); [ -n "$o" ] && [ "$o" != "$$" ] && kill -9 $o 2>/dev/null; fi; echo $$ > $P; trap "rm -f $P" EXIT; '
     'got=0; '
     's1=$(wc -c < "$f1" 2>/dev/null || echo 0); [ "$s1" -lt "$l1" ] && l1=0; '
     '[ "$s1" -gt "$l1" ] && { tail -c +$((l1+1)) "$f1" 2>/dev/null; l1=$s1; got=1; }; '
