@@ -242,6 +242,9 @@ export class MusicCommandService {
   private indexingManager: IndexingManager;
   private aiAnalyzer: AIAnalyzer;
   private onlineSearcher: OnlineSearcher;
+
+  /** 本地检索结果缓存：同一句点歌 10 分钟内不再重复扫索引（首次约 3 秒，命中后 <5ms） */
+  private localSearchCache = new Map<string, { cand: SongSearchCandidate; ts: number }>();
   private memoryService: MemoryService;
   private groupCoordinator?: GroupCoordinator;
   private memoryInitialized: boolean = false;
@@ -1820,6 +1823,13 @@ export class MusicCommandService {
   }
 
   private async findLocalSongCandidate(searchTerm: string): Promise<SongSearchCandidate | null> {
+    const cacheKey = searchTerm.trim().toLowerCase();
+    const cached = this.localSearchCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 600000) {
+      songloft.log.info(`[MusicCommandService] Local search cache hit: "${searchTerm}"`);
+      return cached.cand;
+    }
+
     if (!(await this.indexingManager.waitForReady(INDEX_READY_WAIT_MS))) {
       songloft.log.warn('[MusicCommandService] Song index not ready after wait, skip local search');
       return null;
@@ -1829,7 +1839,9 @@ export class MusicCommandService {
     songloft.log.info(`[MusicCommandService] Searching local song: "${searchTerm}"`);
     const loc = await this.indexingManager.findSongByName(searchTerm);
     if (loc) {
-      return { source: 'local_index', loc };
+      const cand: SongSearchCandidate = { source: 'local_index', loc };
+      this.cacheLocalSearch(cacheKey, cand);
+      return cand;
     }
 
     // 语音识别常把前后两句话粘成一个歌名（"播放灰色头像你能不能把灯"），
@@ -1840,17 +1852,37 @@ export class MusicCommandService {
         songloft.log.info(
           `[MusicCommandService] Local search fallback hit: "${alt}" (from "${searchTerm}")`,
         );
-        return { source: 'local_index', loc: hit };
+        const cand: SongSearchCandidate = { source: 'local_index', loc: hit };
+        this.cacheLocalSearch(cacheKey, cand);
+        return cand;
       }
     }
 
     // 尝试查找独立远程歌曲（不在任何歌单中的外部导入歌曲）
     const standalone = await this.indexingManager.findStandaloneSongByName(searchTerm);
     if (standalone) {
-      return { source: 'remote_song', song: standalone };
+      const cand: SongSearchCandidate = { source: 'remote_song', song: standalone };
+      this.cacheLocalSearch(cacheKey, cand);
+      return cand;
     }
 
     return null;
+  }
+
+  private cacheLocalSearch(key: string, cand: SongSearchCandidate): void {
+    if (!key) return;
+    this.localSearchCache.set(key, { cand, ts: Date.now() });
+    if (this.localSearchCache.size > 200) {
+      const cut = Date.now() - 600000;
+      for (const [k, v] of this.localSearchCache) {
+        if (v.ts < cut) this.localSearchCache.delete(k);
+      }
+      while (this.localSearchCache.size > 200) {
+        const first = this.localSearchCache.keys().next().value as string | undefined;
+        if (!first) break;
+        this.localSearchCache.delete(first);
+      }
+    }
   }
 
   /**

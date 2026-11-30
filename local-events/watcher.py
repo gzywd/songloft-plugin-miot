@@ -151,6 +151,10 @@ class DeviceStream(threading.Thread):
             if now - LAST_EMIT.get(key, 0) < 2:
                 return
             LAST_EMIT[key] = now
+            if len(LAST_EMIT) > 500:
+                cut = now - 600
+                for k in [k for k, v in LAST_EMIT.items() if v < cut]:
+                    LAST_EMIT.pop(k, None)
         with LOCK:
             STATE["seq"] += 1
             item = {"seq": STATE["seq"], "device_id": d["device_id"], "device_name": d["device_name"],
@@ -202,7 +206,9 @@ def push_worker():
         if not ok:
             with PUSH_LOCK:
                 PUSH_Q.insert(0, item)
-                del PUSH_Q[100:]
+                if len(PUSH_Q) > 100:
+                    # 保留正在重试的这条 + 最新的 99 条；丢掉中间最旧的
+                    PUSH_Q[:] = [PUSH_Q[0]] + PUSH_Q[-99:]
             time.sleep(2)
 
 

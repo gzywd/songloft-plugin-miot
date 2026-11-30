@@ -420,6 +420,21 @@ export class ConversationMonitor {
   }
 
   /** 轮询所有设备，同一设备不重叠，不同设备互不阻塞。 */
+  /** 去重表只增不删会长期涨内存：超过 2000 条时清掉 10 分钟前的条目 */
+  private pruneLocalMaps(): void {
+    if (this.localCounts.size <= 2000) return;
+    const cut = Date.now() - 600000;
+    for (const [k, v] of this.localCounts) {
+      if (v.ts < cut) this.localCounts.delete(k);
+    }
+    for (const [k, v] of this.localTs) {
+      if (v < cut) this.localTs.delete(k);
+    }
+    for (const [k, v] of this.cloudTs) {
+      if (v < cut) this.cloudTs.delete(k);
+    }
+  }
+
   private static normText(t: string): string {
     return (t || '').replace(/[\s，。！？,.!?]+/g, '');
   }
@@ -442,15 +457,16 @@ export class ConversationMonitor {
     if (!dm) return false;
 
     const key = dm.deviceId + '|' + ConversationMonitor.normText(q);
-    const cnt = this.localCounts.get(key);
-    if (cnt && cnt.local >= cnt.cloud) {
+    // 纯推送模式下不再用「本地/云端计数」对齐：云端已不参与，计数永远对不上会吞掉同句重说。
+    // 改用短时间窗：同一句 5 秒内只投一次（防自听回声），5 秒后重说是新的意图。
+    const lastSame = this.localTs.get(key) || 0;
+    if (Date.now() - lastSame < 5000) {
       if (isDebugLog()) songloft.log.info('[ConversationMonitor] push skip dup key=' + key.slice(0, 50));
       return true;
     }
-    if (cnt) { cnt.local += 1; cnt.ts = Date.now(); }
-    else this.localCounts.set(key, { local: 1, cloud: 0, ts: Date.now() });
     this.localTs.set(key, Date.now());
     this.lastLocalEventAt = Date.now();
+    this.pruneLocalMaps();
 
     const msg: ConversationMessage = {
       account_id: dm.accountId,
