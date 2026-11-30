@@ -102,7 +102,9 @@ export class ConversationMonitor {
   private localCounts = new Map<string, { local: number; cloud: number; ts: number }>();
   private localTs = new Map<string, number>();  // key -> 最近一次本地投递时间
   private cloudTs = new Map<string, number>();  // key -> 最近一次云端投递时间
-  private lastLocalEventAt = 0;                 // 最近一次本地事件投递时间（本地源健康判据）
+  private lastLocalEventAt = 0;                 // 最近一次本地事件投递时间
+  private localHealthyAt = 0;                   // 最近一次本地源 HTTP 成功时间
+  private localWasHealthy = false;              // 上一轮健康状态，用于切换日志与重建基线
 
   /** 设备监听状态: "accountId:deviceId" → DeviceMonitorState */
   private devices: Map<string, DeviceMonitorState> = new Map();
@@ -393,6 +395,33 @@ export class ConversationMonitor {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+
+    // 本地事件源健康（15 秒内有成功拉取）时暂停云端轮询：请求量降为 0，
+    // 只保留每秒一次的健康检查；一旦失效立刻恢复轮询并重建基线。
+    if (this.localEnabled) {
+      const healthy = Date.now() - this.localHealthyAt < 15000;
+      if (healthy) {
+        if (!this.localWasHealthy) {
+          this.localWasHealthy = true;
+          songloft.log.info('[ConversationMonitor] 本地源健康，暂停云端轮询');
+        }
+        this.pollTimer = setTimeout(() => {
+          this.pollTimer = null;
+          this.schedulePoll(generation);
+        }, 1000);
+        return;
+      }
+      if (this.localWasHealthy) {
+        this.localWasHealthy = false;
+        for (const dm of this.devices.values()) {
+          dm.primed = false;
+          dm.nextPollAt = 0;
+          dm.retryDelayMs = 0;
+          dm.idleDelayMs = 0;
+        }
+        songloft.log.warn('[ConversationMonitor] 本地源中断，恢复云端轮询并重建基线');
+      }
+    }
     let nextPollAt = Infinity;
     for (const dm of this.devices.values()) {
       if (dm.isRunning && !this.inFlight.has(this.makeKey(dm.accountId, dm.deviceId))) {
@@ -441,9 +470,10 @@ export class ConversationMonitor {
    * 云端轮询保留，做兜底与对账（同句 20 秒内不重复投递）。
    */
   private async pollLocal(generation: number): Promise<void> {
-    const url = this.localUrl + '/events?after=' + this.localSeq + '&wait=0.5';
+    const url = this.localUrl + '/events?after=' + this.localSeq + '&wait=0.25';
     const resp: any = await fetch(url, { headers: { 'X-Watcher-Token': this.localToken } });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    this.localHealthyAt = Date.now();
     const data = JSON.parse(await resp.text()) as { seq?: number; events?: any[] };
     if (typeof data.seq === 'number') this.localSeq = Math.max(this.localSeq, data.seq);
     const events = data.events || [];
